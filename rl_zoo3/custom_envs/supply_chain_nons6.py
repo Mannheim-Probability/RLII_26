@@ -125,7 +125,7 @@ class SupplyChainNonS6Env(gym.Env):
         holding_cost: float = 0.25,
         overflow_cost: float = 8.0,
         lost_sales_cost: float = 10,
-        episode_length: int = 1100,
+        episode_length: int = 1024,
         initial_inventory: Optional[int] = None,
         order_history_length: Optional[int] = None,
         render_mode: Optional[str] = None,
