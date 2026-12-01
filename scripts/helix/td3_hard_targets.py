@@ -18,14 +18,20 @@ FULL_STEPS = 5_000_000
 PILOT_STEPS = 500_000
 EVAL_FREQ = 25_000
 INTERVALS = (2, 100, 1_000, 10_000, 50_000)
+DELAYED_ACTOR_TARGET_INTERVALS = (2, 50, 100, 500, 1_000, 10_000)
 ALGORITHMS = ("td3_target_interval", "ic_td3")
 POLYAK_ALGORITHM = "ic_td3_polyak"
 FIXED_POLYAK_MODE = "polyak-fixed-full"
 SWEEPS = {
-    "pilot": (ALGORITHMS, f"{TAG}-pilot"),
-    "full": (ALGORITHMS, TAG),
-    "polyak-full": ((POLYAK_ALGORITHM,), "ic-td3-polyak-adam-sgd-v2"),
-    FIXED_POLYAK_MODE: (("td3_target_interval",), "td3-polyak-fixed-adam-sgd-v2"),
+    "pilot": (ALGORITHMS, (1_000,), f"{TAG}-pilot"),
+    "full": (ALGORITHMS, INTERVALS, TAG),
+    "polyak-full": ((POLYAK_ALGORITHM,), INTERVALS, "ic-td3-polyak-adam-sgd-v2"),
+    FIXED_POLYAK_MODE: (("td3_target_interval",), INTERVALS, "td3-polyak-fixed-adam-sgd-v2"),
+    "delayed-actor-target-full": (
+        ("ic_td3_delayed_actor_target",),
+        DELAYED_ACTOR_TARGET_INTERVALS,
+        "ic-td3-delayed-actor-target-adam-sgd-v2",
+    ),
 }
 OPTIMIZERS = ("adam", "sgd")
 
@@ -40,8 +46,8 @@ def training_command(
 ) -> tuple[list[str], Path, str]:
     is_pilot = mode == "pilot"
     is_fixed_polyak = mode == FIXED_POLYAK_MODE
-    algorithms, tag = SWEEPS[mode]
-    intervals, optimizers = ((1_000,), (pilot_optimizer,)) if is_pilot else (INTERVALS, OPTIMIZERS)
+    algorithms, intervals, tag = SWEEPS[mode]
+    optimizers = (pilot_optimizer,) if is_pilot else OPTIMIZERS
     matrix = list(product(algorithms, intervals, optimizers, range(10)))
     if not 0 <= task_id < len(matrix):
         raise ValueError(f"Task ID {task_id} is outside 0-{len(matrix) - 1} for {mode}")

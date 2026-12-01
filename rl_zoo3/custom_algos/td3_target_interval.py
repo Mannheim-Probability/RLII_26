@@ -17,6 +17,8 @@ class TD3WithTargetInterval(TD3):
         target updates. Defaults to ``policy_delay``, which controls the actor.
     """
 
+    _actor_target_update_period = 1  # Measured in critic target updates.
+
     def __init__(
         self,
         policy: str | type[TD3Policy],
@@ -42,12 +44,14 @@ class TD3WithTargetInterval(TD3):
     def _get_next_target_update_interval(self) -> int:
         return self.target_update_interval
 
-    def _update_target_networks(self) -> None:
-        polyak_update(self.critic.parameters(), self.critic_target.parameters(), self.tau)
-        polyak_update(self.actor.parameters(), self.actor_target.parameters(), self.tau)
+    def _update_target_networks(self, *, update_critic: bool = True, update_actor: bool = True) -> None:
         # Copy BatchNorm running statistics, as in SB3.
-        polyak_update(self.critic_batch_norm_stats, self.critic_batch_norm_stats_target, 1.0)
-        polyak_update(self.actor_batch_norm_stats, self.actor_batch_norm_stats_target, 1.0)
+        if update_critic:
+            polyak_update(self.critic.parameters(), self.critic_target.parameters(), self.tau)
+            polyak_update(self.critic_batch_norm_stats, self.critic_batch_norm_stats_target, 1.0)
+        if update_actor:
+            polyak_update(self.actor.parameters(), self.actor_target.parameters(), self.tau)
+            polyak_update(self.actor_batch_norm_stats, self.actor_batch_norm_stats_target, 1.0)
 
     def train(self, gradient_steps: int, batch_size: int = 100) -> None:
         # Follow SB3 TD3.train() with a separate condition for target updates.
@@ -85,13 +89,15 @@ class TD3WithTargetInterval(TD3):
                 self.actor.optimizer.step()
 
             if self._n_updates >= self._next_target_update:
-                self._update_target_networks()
+                update_actor = (self._n_target_updates + 1) % self._actor_target_update_period == 0
+                self._update_target_networks(update_actor=update_actor)
                 self._n_target_updates += 1
                 self.current_target_update_interval = self._get_next_target_update_interval()
                 self._next_target_update = self._n_updates + self.current_target_update_interval
 
         self.logger.record("train/n_updates", self._n_updates, exclude="tensorboard")
         self.logger.record("train/n_target_updates", self._n_target_updates)
+        self.logger.record("train/n_actor_target_updates", self._n_target_updates // self._actor_target_update_period)
         self.logger.record("train/target_update_interval", self.current_target_update_interval)
         if actor_losses:
             self.logger.record("train/actor_loss", np.mean(actor_losses))

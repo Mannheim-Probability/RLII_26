@@ -57,6 +57,20 @@ Die Zuordnung einzelner Array-Tasks kann ohne GPU geprüft werden:
 .venv/bin/python -m scripts.helix.td3_hard_targets full --task-id 199 --dry-run
 ```
 
+## IC-TD3 mit verzögertem Actor-Target
+
+Der Sweep startet `ic_td3_delayed_actor_target` auf `LunarLanderContinuous-v3` mit den initialen Critic-Target-Intervallen `2`, `50`, `100`, `500`, `1000` und `10000`. Die Intervalle wachsen geometrisch. Das Actor-Target wird beim zweiten, vierten und jedem weiteren geraden Critic-Target-Ereignis aktualisiert. Die Metriken `train/n_target_updates` und `train/n_actor_target_updates` zählen die beiden Update-Typen.
+
+Das Array umfasst 120 Tasks mit Adam und SGD ohne Momentum und jeweils den Seeds `0–9`. Pro Task sind fünf Millionen Environment-Schritte vorgesehen. Evaluation, Slurm-Ressourcen und `tau=1.0` entsprechen dem vollständigen Hard-Target-Sweep. In `RL2_2026/target_updates_td3` erhalten die Läufe den Tag `ic-td3-delayed-actor-target-adam-sgd-v2`. Die Ergebnisse liegen standardmäßig unter `logs/target_updates_td3/helix-v2/delayed-actor-target-full/<job-id>`.
+
+```bash
+sbatch scripts/helix/ic_td3_delayed_actor_target_full.slurm
+```
+
+```bash
+.venv/bin/python -m scripts.helix.td3_hard_targets delayed-actor-target-full --task-id 119 --dry-run
+```
+
 ## IC-TD3-Polyak-Sweep
 
 Der Polyak-Sweep startet 100 Tasks mit `ic_td3_polyak` auf `LunarLanderContinuous-v3`. Für jede der fünf initialen Zykluslängen `2`, `100`, `1000`, `10000` und `50000` laufen Adam und SGD ohne Momentum jeweils mit den Seeds `0–9`. Der Launcher übergibt die Zykluslänge als `initial_tau_cycle_length`. Der Algorithmus berechnet `tau` aus der aktuellen Zykluslänge.

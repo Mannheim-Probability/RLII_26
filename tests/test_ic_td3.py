@@ -9,6 +9,7 @@ from stable_baselines3.common.type_aliases import ReplayBufferSamples
 from rl_zoo3.custom_algos.ddpg_target_interval import DDPGWithTargetInterval
 from rl_zoo3.custom_algos.ic_ddpg import ICDDPG
 from rl_zoo3.custom_algos.ic_td3 import ICTD3
+from rl_zoo3.custom_algos.ic_td3_delayed_actor_target import ICTD3DelayedActorTarget
 from rl_zoo3.custom_algos.ic_td3_polyak import ICTD3Polyak
 from rl_zoo3.custom_algos.td3_target_interval import TD3WithTargetInterval
 
@@ -154,6 +155,78 @@ def test_geometric_intervals_and_checkpoint(tmp_path, prepare_training, algorith
     actor_delay = actor_kwargs.get("policy_delay", 1)
     assert actor_steps == list(range(actor_delay, 16, actor_delay))
     assert model._next_target_update == 20
+
+
+@pytest.mark.parametrize(
+    ("geometric", "critic_target_steps"),
+    [(False, (2, 4, 6, 8, 10, 12, 14)), (True, (2, 5, 9, 14))],
+)
+def test_delayed_actor_target_schedule(tmp_path, prepare_training, geometric, critic_target_steps):
+    model = ICTD3DelayedActorTarget(
+        "MlpPolicy",
+        "Pendulum-v1",
+        initial_target_update_interval=2,
+        geometric_target_update_intervals=geometric,
+        gamma=0.7,
+        tau=0.25,
+        policy_delay=2,
+        policy_kwargs={"net_arch": [8]},
+        buffer_size=16,
+        seed=0,
+        device="cpu",
+    )
+    prepare_training(model)
+    actor_steps = []
+    model.actor.optimizer.register_step_post_hook(lambda *_, model=model: actor_steps.append(model._n_updates))
+    actor_target_steps = critic_target_steps[1::2]
+
+    for step in range(1, 16):
+        targets = (
+            (model.critic, model.critic_target, critic_target_steps),
+            (model.actor, model.actor_target, actor_target_steps),
+        )
+        previous_states = [deepcopy(target.state_dict()) for _, target, _ in targets]
+        model.train(1, batch_size=4)
+
+        for (online, target, target_steps), before in zip(targets, previous_states, strict=True):
+            if step in target_steps:
+                expected = {
+                    name: th.lerp(before[name], parameter, model.tau) for name, parameter in online.state_dict().items()
+                }
+                th.testing.assert_close(target.state_dict(), expected)
+            else:
+                th.testing.assert_close(target.state_dict(), before, rtol=0, atol=0)
+
+        metrics = model.logger.name_to_value
+        assert metrics["train/n_target_updates"] == sum(target_step <= step for target_step in critic_target_steps)
+        assert metrics["train/n_actor_target_updates"] == sum(target_step <= step for target_step in actor_target_steps)
+
+        if step == critic_target_steps[0]:
+            checkpoint = tmp_path / "delayed_actor_target.zip"
+            model.save(checkpoint)
+            model = ICTD3DelayedActorTarget.load(checkpoint, env=model.get_env(), device="cpu")
+            assert model._n_target_updates == 1
+            assert model._next_target_update == critic_target_steps[1]
+            prepare_training(model)
+            model.actor.optimizer.register_step_post_hook(lambda *_, model=model: actor_steps.append(model._n_updates))
+
+    assert actor_steps == list(range(2, 16, 2))
+
+
+def test_update_actor_target_only():
+    model = ICTD3DelayedActorTarget(
+        "MlpPolicy", "Pendulum-v1", tau=1.0, policy_kwargs={"net_arch": [8]}, buffer_size=16, device="cpu"
+    )
+    critic_target_before = deepcopy(model.critic_target.state_dict())
+    with th.no_grad():
+        for network in (model.actor, model.critic):
+            for parameter in network.parameters():
+                parameter.add_(1)
+
+    model._update_target_networks(update_critic=False)
+
+    th.testing.assert_close(model.actor_target.state_dict(), model.actor.state_dict(), rtol=0, atol=0)
+    th.testing.assert_close(model.critic_target.state_dict(), critic_target_before, rtol=0, atol=0)
 
 
 def test_polyak_cycle_updates_and_checkpoint(tmp_path, prepare_training):

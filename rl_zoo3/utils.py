@@ -28,6 +28,7 @@ from rl_zoo3.custom_algos.ddpg_target_interval import DDPGWithTargetInterval
 from rl_zoo3.custom_algos.ic_ddpg import ICDDPG
 from rl_zoo3.custom_algos.ic_dqn import ICDQN
 from rl_zoo3.custom_algos.ic_td3 import ICTD3
+from rl_zoo3.custom_algos.ic_td3_delayed_actor_target import ICTD3DelayedActorTarget
 from rl_zoo3.custom_algos.ic_td3_polyak import ICTD3Polyak
 from rl_zoo3.custom_algos.td3_target_interval import TD3WithTargetInterval
 
@@ -43,6 +44,7 @@ ALGOS: dict[str, type[BaseAlgorithm]] = {
     "ic_ddpg": ICDDPG,
     "ic_dqn": ICDQN,
     "ic_td3": ICTD3,
+    "ic_td3_delayed_actor_target": ICTD3DelayedActorTarget,
     "ic_td3_polyak": ICTD3Polyak,
     # SB3 Contrib,
     "ars": ARS,
@@ -61,6 +63,7 @@ OFF_POLICY_ALGOS = {
     "ic_ddpg",
     "ic_dqn",
     "ic_td3",
+    "ic_td3_delayed_actor_target",
     "ic_td3_polyak",
     "qrdqn",
     "sac",

@@ -41,7 +41,7 @@ class ICTD3Polyak(TD3WithTargetInterval):
         self._tau_cycle_end = initial_length
         self.target_parameter_age = 0.0
 
-    def _update_target_networks(self) -> None:
+    def _update_target_networks(self, *, update_critic: bool = True, update_actor: bool = True) -> None:
         # The last critic step of a cycle still uses that cycle's coefficient.
         if self._n_updates > self._tau_cycle_end:
             self._tau_cycle_index += 1
@@ -49,8 +49,9 @@ class ICTD3Polyak(TD3WithTargetInterval):
             self._tau_cycle_end += self._tau_cycle_length
 
         self.tau = 2.0 / (self._tau_cycle_length + 1)
-        super()._update_target_networks()
-        self.target_parameter_age = (1 - self.tau) * (self.target_parameter_age + 1)
+        super()._update_target_networks(update_critic=update_critic, update_actor=update_actor)
+        if update_critic:
+            self.target_parameter_age = (1 - self.tau) * (self.target_parameter_age + 1)
 
     def train(self, gradient_steps: int, batch_size: int = 100) -> None:
         super().train(gradient_steps, batch_size)
