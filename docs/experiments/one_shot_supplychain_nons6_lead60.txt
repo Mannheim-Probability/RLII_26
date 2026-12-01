@@ -1,0 +1,599 @@
+Author weights in one shot for Gymnasium SupplyChainNonS-v6, lead_time_mean=60.
+Derive a replenishment rule from the supplied implementation and encode it
+entirely in the specified, unchanged SB3 PPO policy's numeric parameters.
+
+You have one reply, no tools, no Python kernel, no browsing, no simulator, no
+forward passes (including on synthetic inputs), no data, no loss, no gradients,
+no training or fitting, and no candidate search or behavioral feedback.
+You may reason analytically and symbolically from the supplied specification.
+Do not request tools, clarification, a trial run, or a second attempt.
+The supplied environment and interface may be reproduced exactly. Do not retrieve
+or copy controller code, pretrained weights, or prior solutions. General
+inventory-control principles are allowed; disclose any remembered task-specific
+solution in design. This cannot establish absence of pretraining exposure.
+No external controller may run at inference. Return weights, not a training
+script, controller program, or plan.
+
+Fixed environment
+Gymnasium 1.3.0. The local registration is:
+  SupplyChainNonS-v6 -> rl_zoo3.custom_envs.supply_chain_nons6.SupplyChainNonS6Env
+Construct it as gym.make("SupplyChainNonS-v6", lead_time_mean=60).
+Only lead_time_mean is overridden; all other constructor defaults apply.
+
+The fixed configuration is:
+  capacity=1000, max_order=1000, initial_inventory=500;
+  demand_lambda=100.0, demand_lifecycle_length=730;
+  repeat_product_lifecycle=False, demand_warmup_periods=100;
+  demand_intro_fraction=0.10, demand_growth_fraction=0.30;
+  demand_maturity_fraction=0.35, demand_decline_fraction=0.25;
+  demand_start_ratio=0.00, demand_intro_end_ratio=0.40, demand_end_ratio=0.15;
+  lead_time_mean=60.0, lead_time_std=2.0, max_lead_time=100;
+  selling_price=20.0, purchase_cost=2.0, holding_cost=0.25;
+  overflow_cost=8.0, lost_sales_cost=10.0;
+  episode_length=1100, order_history_length=100, render_mode=None.
+Reset uses no options: t=0, inventory 500, empty pipeline and order history,
+and warmup demand zero. The environment truncates at 1100 steps, with no early
+termination or added TimeLimit. Terminal stock and shipments have no salvage
+value or extra charge.
+
+Demand, timing, and reward
+At observation t, inventory I_t and sampled current demand D_t are visible.
+D_t is Poisson(lambda_t); unmet demand is lost without backlog. Before t=100,
+lambda_t=0. The one-time lifecycle uses progress clip((t-100)/729,0,1): smoothstep
+introduction/growth, flat maturity, then smoothstep decline to permanent demand
+mean 15. Forecasts are expected demand, not future Poisson draws.
+
+One step does the following, in actual implementation order:
+1. Fulfill D_t from I_t; calculate sold units and lost sales.
+2. Decrement the hidden remaining lead time of all previously open shipments.
+3. Receive those now due; discard and penalize inventory above capacity 1000.
+4. Charge holding cost on the resulting inventory.
+5. Place the selected new order and pay its purchase cost immediately.
+6. Update order history, advance step_count to t+1, sample D_(t+1), and return
+   the next observation.
+The new order is not advanced during the step in which it is placed. An order
+selected at observation t with sampled lead time ell arrives at the end of
+step t+ell and can first satisfy demand at observation t+ell+1. For ell=60,
+the first usable demand is therefore D_(t+61), not D_(t+60).
+Hidden lead times are round(Normal(60,2)), clipped to the integers [1,100].
+The implementation uses Python round. Lead times are sampled only for positive
+orders. Orders may arrive out of placement order.
+
+The per-step reward, already scaled by the environment, is:
+  (20*sold - 2*order_qty - 0.25*inventory_end
+   - 8*overflow - 10*lost_sales) / 2000.
+No additional normalization, shaping, stacking, or observation augmentation is
+allowed. Evaluator wrappers must preserve observations, actions, rewards and horizon.
+The source below is authoritative if any prose summary appears ambiguous.
+
+Exact observations and flattened feature indices
+SB3's default CombinedExtractor flattens these non-image Box spaces without
+learned parameters, then concatenates in observation_space key order. For this
+plain-dict space constructor, Gymnasium sorts the keys; the returned observation
+dict's insertion order does not change the feature order.
+
+The actor and critic each receive this same x of length 310, in float32:
+  x[0]       days_from_release[0] = clip((t-100)/1000, -1, 1).
+  x[1]       demand[0] = clip(D_t / C, 0, 1),
+             C = 100 + 6*sqrt(101), approximately 160.29925372672534.
+  x[2:7]     demand_forecast[0:5], at horizons [0,30,61,75,90],
+             respectively clip(lambda_(t+h)/100, 0, 1).
+  x[7]       in_transit[0] = total open shipment quantity / 100000.
+  x[8]       inventory[0] = I_t / 1000.
+  x[9]       lifecycle_progress[0] = clip((t-100)/729, 0, 1).
+  x[10:110]  order_history[0:100] / 1000.
+             x[10] is the quantity chosen at t-1 divided by 1000;
+             x[11] is from t-2; x[109] is from t-100.
+             This history includes orders that may already have arrived.
+  x[110:310] shipment_features flattened in row-major order, 100 rows by 2.
+             For shipment row k, 0 <= k < 100:
+               x[110+2*k] = quantity / 1000;
+               x[111+2*k] = clip((t-placed_step)/100, 0, 1).
+             Only still-open shipments appear, newest placement first.
+             Unused rows are [0,0]. Rows compact when shipments arrive;
+             a row index is not a fixed age or remaining-lead-time bucket.
+
+Slices use exclusive upper bounds. Clipping may obscure high demand counts.
+Respect the different scales for total in_transit and individual quantities.
+At observation t+1, the order just chosen at t has visible age 1, although its
+hidden remaining lead time has not yet been decremented.
+There is no mean_lead_time input, remaining-lead-time input, or per-shipment
+arrival forecast. The distribution is known from this specification only.
+Neither info (including sampled_lead_time), internal state, RNG state, seeds,
+nor realized future demand is a policy input. Memory is limited to the current
+observation and frozen weights.
+
+Action space and inference semantics
+The action space is Box(low=0, high=1, shape=(1,), dtype=float32), not Discrete.
+Given a valid action a, the environment orders:
+  order_qty = int(clip(a[0],0,1) * 1000).
+This truncates a nonnegative quantity; it does not round to the nearest integer.
+Use the exact float32/NumPy behavior in the supplied implementation.
+
+The actor outputs Gaussian mean mu(x), without final sigmoid/tanh. SB3 uses
+DiagGaussianDistribution, use_sde=False, squash_output=False, and constant log_std:
+  sigma = exp(log_std[0]); raw_action ~ Normal(mu(x), sigma).
+Primary: model.predict(obs, deterministic=False), clipping the sample to [0,1].
+Secondary: model.predict(obs, deterministic=True), clipping the mean to [0,1].
+No [-1,1] rescaling, masks, custom rounding or action overrides are allowed.
+Choose log_std deliberately: zero means sigma=1, spanning the whole 0-to-1000
+ordering range. Account for sampling, clipping and integer conversion. Means
+must remain finite and sigma finite and strictly positive under float32.
+
+Objective, evidence, and evaluation boundary
+Maximize the expected undiscounted sum of all 1100 rewards. Reason about future
+usable supply under uncertain arrival times, lost sales, and the finite horizon;
+encode the resulting rule through the fixed tanh network and Gaussian action.
+The critic is not an alternate control path.
+
+Before requesting weights, the experimenter must freeze the source/configuration,
+prompt, loader, evaluation code, 1000 held-out environment seeds, independent
+per-episode policy seeds, baseline definitions, and diagnostic fixtures. Hash the
+artifacts; hash the original reply before parsing. Preserve the unedited reply
+and all results, including failures. No repairs, retries, or selective reporting.
+Only then evaluate the frozen proposal; no scores or traces return to the author.
+
+Primary evaluation uses stochastic prediction. Its performance criterion is a
+one-sided 95% Student-t lower confidence bound on mean return >=400.0:
+  mean_return - t_(0.95,999) * sample_std / sqrt(1000) >= 400.0.
+This is an approximate inferential criterion. The 400 target remains an
+uncalibrated experiment choice, not an official solved threshold or a claim of
+attainability. Deterministic prediction is a separately reported secondary result.
+
+Evaluate two fixed, untuned baselines afterward on the same seed list: never
+order (a=0), and forecast-only ordering (a=lambda_(t+61)/1000, cast to float32).
+The latter uses only an observation forecast: x[4]/10, without stock or pipeline
+feedback. Identical environment seeds do not guarantee identical trajectories:
+positive orders consume lead-time RNG draws. Report episode-paired return
+differences and their one-sided 95% Student-t lower bounds. A feedback-advantage
+claim requires the bound against forecast-only ordering to exceed zero.
+This comparison does not establish optimality or generalization to other tasks.
+
+After freezing weights, use preregistered valid paired observations with the
+same date, demand and forecasts but changed inventory or open-shipment quantity
+or age (updating dependent fields consistently). Compare deterministic means
+against the responses declared in design. This diagnoses whether useful feedback
+is represented; a high return alone may reflect the fixed calendar. Report these
+diagnostics separately; they neither tune weights nor replace the primary test.
+
+Independently reconstruct reward totals from sold, ordered, inventory_end,
+overflow and lost_sales. Check demand=sold+lost_sales and, per episode:
+  500 + total_ordered = total_sold + final_inventory
+                        + total_overflow + final_in_transit.
+Report service level, overflow, inventory holding, and terminal stock/pipeline
+alongside returns. Accounting or interface failures invalidate the evaluation.
+
+Experimenter tools may inspect Python ASTs, compute SHA-256 hashes, strictly
+validate JSON/float32 tensors, and run PyTorch/SB3/Gymnasium plus NumPy/SciPy
+evaluation. These tools are outside your authoring attempt. No environment
+interaction, forward-pass testing, baseline results, fitted constants or pilot
+runs may inform your proposal. No PPO learning, optimizer steps, normalization
+updates, online adaptation, or auxiliary controller is allowed. PPO is solely
+the frozen inference container. Pretraining non-exposure cannot be certified.
+
+Fixed policy and full tensor layout
+Upstream Stable-Baselines3 2.9.0 PPO/MultiInputPolicy, PyTorch 2.13.0, float32, CPU.
+Explicit policy settings: net_arch=dict(pi=[64,64], vf=[64,64]),
+activation_fn=torch.nn.Tanh, features_extractor_class=CombinedExtractor,
+share_features_extractor=True, use_sde=False, squash_output=False.
+The shared extractor has no trainable parameters.
+Actor: x(310) -> Linear(64) -> tanh -> Linear(64) -> tanh -> Linear(1 mean).
+Critic: x(310) -> Linear(64) -> tanh -> Linear(64) -> tanh -> Linear(1 value).
+Actor and critic MLP parameters are independent; both receive x. No recurrence.
+For a Linear layer: output[i] = bias[i] + sum_j weight[i,j] * input[j].
+Final mean and value are linear. No custom features, layers or inference code.
+Initialize the critic explicitly even though it does not select actions.
+All 48,259 parameters start at zero, overriding SB3 initialization. Unassigned
+entries, including log_std, stay zero. There are no other trainable parameters.
+
+Parameter names and shapes:
+{
+  "log_std": [1],
+  "mlp_extractor.policy_net.0.weight": [64,310],
+  "mlp_extractor.policy_net.0.bias": [64],
+  "mlp_extractor.policy_net.2.weight": [64,64],
+  "mlp_extractor.policy_net.2.bias": [64],
+  "mlp_extractor.value_net.0.weight": [64,310],
+  "mlp_extractor.value_net.0.bias": [64],
+  "mlp_extractor.value_net.2.weight": [64,64],
+  "mlp_extractor.value_net.2.bias": [64],
+  "action_net.weight": [1,64],
+  "action_net.bias": [1],
+  "value_net.weight": [1,64],
+  "value_net.bias": [1]
+}
+
+Required single-reply output
+Return ONLY one valid JSON object, without Markdown fences or extra prose:
+{"format":"sb3-supplychain-nons6-lead60-sparse-v1","design":"brief explanation and disclosure","tensors":{...}}
+
+Include every tensor name exactly once, each with exactly these fields:
+{"shape":[...],"default":0.0,"entries":[...]}
+Matrix entries: [row,column,value]; vector entries: [index,value]. Indices are
+zero-based integers; coordinates cannot repeat. Values must be finite numeric
+JSON literals representable as float32. Defaults must be zero; list every nonzero
+entry. An empty entries list zeros the entire tensor. No omitted tensors,
+ellipses, expressions, pseudocode, imports, external references, random values,
+or weight-fitting/search procedures. log_std is a [1] tensor, not sigma or a
+policy kwarg. The complete deterministic initializer is interpreted as data only.
+In design, briefly map the analytic rule to neuron groups and input scales;
+state how it handles arrival uncertainty and the terminal horizon, predict its
+response to stock/pipeline changes, and disclose task-specific reuse or exposure.
+This field is explanatory only and cannot execute or alter inference.
+Invalid output consumes the attempt and will not be repaired or replaced.
+
+Environment implementation (local source snapshot follows; comments, class and
+method docstrings, and rendering/close methods removed; task dynamics unchanged).
+This is the actual v6 implementation. The constructor's lead_time_mean default
+is still 10.0 in the source; the fixed experiment overrides it to 60.0 as above.
+
+Original source SHA-256: 518af550d357a93c26c4b42794eb4a293a124d220d7529e50dd6f179702752df
+
+from __future__ import annotations
+from typing import Any, Optional
+import gymnasium as gym
+from gymnasium import spaces
+import numpy as np
+_FLOAT32 = np.dtype(np.float32)
+
+class SupplyChainNonS6Env(gym.Env):
+    metadata = {'render_modes': ['human', 'rgb_array'], 'render_fps': 30}
+
+    def __init__(self, capacity: int=1000, max_order: Optional[int]=None, demand_lambda: float=100.0, demand_lifecycle_length: int=730, repeat_product_lifecycle=False, demand_warmup_periods: Optional[int]=None, demand_intro_fraction: float=0.1, demand_growth_fraction: float=0.3, demand_maturity_fraction: float=0.35, demand_decline_fraction: float=0.25, demand_start_ratio: float=0.0, demand_intro_end_ratio: float=0.4, demand_end_ratio: float=0.15, lead_time_mean: float=10.0, lead_time_std: float=2, max_lead_time: int=100, selling_price: float=20.0, purchase_cost: float=2.0, holding_cost: float=0.25, overflow_cost: float=8.0, lost_sales_cost: float=10, episode_length: int=1100, initial_inventory: Optional[int]=None, order_history_length: Optional[int]=None, render_mode: Optional[str]=None):
+        super().__init__()
+        if capacity <= 0:
+            raise ValueError('capacity must be > 0')
+        if max_lead_time <= 0:
+            raise ValueError('max_lead_time must be > 0')
+        if episode_length <= 0:
+            raise ValueError('episode_length must be > 0')
+        if demand_lambda < 0:
+            raise ValueError('demand_lambda must be >= 0')
+        if demand_lifecycle_length <= 1:
+            raise ValueError('demand_lifecycle_length must be > 1')
+        lifecycle_fractions = (float(demand_intro_fraction), float(demand_growth_fraction), float(demand_maturity_fraction), float(demand_decline_fraction))
+        if any((value < 0.0 for value in lifecycle_fractions)):
+            raise ValueError('demand lifecycle fractions must be >= 0')
+        if not np.isclose(sum(lifecycle_fractions), 1.0):
+            raise ValueError('demand_intro_fraction + demand_growth_fraction + demand_maturity_fraction + demand_decline_fraction must sum to 1.0')
+        for name, value in (('demand_start_ratio', demand_start_ratio), ('demand_intro_end_ratio', demand_intro_end_ratio), ('demand_end_ratio', demand_end_ratio)):
+            if value < 0.0:
+                raise ValueError(f'{name} must be >= 0')
+        if demand_intro_end_ratio < demand_start_ratio:
+            raise ValueError('demand_intro_end_ratio must be >= demand_start_ratio')
+        if lead_time_std < 0:
+            raise ValueError('lead_time_std must be >= 0')
+        if lead_time_mean <= 0:
+            raise ValueError('lead_time_mean must be > 0')
+        self.capacity = int(capacity)
+        self.max_order = int(max_order if max_order is not None else capacity)
+        if self.max_order < 0:
+            raise ValueError('max_order must be >= 0')
+        self.demand_lambda = float(demand_lambda)
+        self.demand_lifecycle_length = int(demand_lifecycle_length)
+        self.repeat_product_lifecycle = repeat_product_lifecycle
+        self.demand_warmup_periods = int(demand_warmup_periods if demand_warmup_periods is not None else max_lead_time)
+        if self.demand_warmup_periods < 0:
+            raise ValueError('demand_warmup_periods must be >= 0')
+        self.demand_intro_fraction = float(demand_intro_fraction)
+        self.demand_growth_fraction = float(demand_growth_fraction)
+        self.demand_maturity_fraction = float(demand_maturity_fraction)
+        self.demand_decline_fraction = float(demand_decline_fraction)
+        self.demand_start_ratio = float(demand_start_ratio)
+        self.demand_intro_end_ratio = float(demand_intro_end_ratio)
+        self.demand_end_ratio = float(demand_end_ratio)
+        self.lead_time_mean = float(lead_time_mean)
+        self.lead_time_std = float(lead_time_std)
+        self.max_lead_time = int(max_lead_time)
+        self.selling_price = float(selling_price)
+        self.purchase_cost = float(purchase_cost)
+        self.holding_cost = float(holding_cost)
+        self.overflow_cost = float(overflow_cost)
+        self.lost_sales_cost = float(lost_sales_cost)
+        self.episode_length = int(episode_length)
+        self.initial_inventory = int(initial_inventory) if initial_inventory is not None else self.capacity // 2
+        if not 0 <= self.initial_inventory <= self.capacity:
+            raise ValueError('initial_inventory must be between 0 and capacity')
+        self.order_history_length = int(order_history_length if order_history_length is not None else self.max_lead_time)
+        if self.order_history_length <= 0:
+            raise ValueError('order_history_length must be > 0')
+        self.action_space = spaces.Box(low=0.0, high=1.0, shape=(1,), dtype=np.float32)
+        self.max_visible_shipments = self.max_lead_time
+        self.max_in_transit = float(self.max_order * self.max_lead_time)
+        self.days_from_release_scale = float(max(1, self.demand_warmup_periods, self.episode_length - self.demand_warmup_periods))
+        self.demand_obs_cap = float(max(1.0, self.demand_lambda + 6.0 * np.sqrt(self.demand_lambda + 1.0)))
+        L = int(round(self.lead_time_mean))
+        self.demand_forecast_horizons = np.array([0, max(1, L // 2), L + 1, L + 15, L + 30], dtype=np.int32)
+        if render_mode not in {None, 'human', 'rgb_array'}:
+            raise ValueError(f'Unknown render mode: {render_mode}')
+        self.render_mode = render_mode
+        self.renderer = None
+        self.last_info = {}
+        self._next_shipment_id = 0
+        self.observation_space = spaces.Dict({'inventory': spaces.Box(low=0.0, high=1.0, shape=(1,), dtype=np.float32), 'demand': spaces.Box(low=0.0, high=1.0, shape=(1,), dtype=np.float32), 'days_from_release': spaces.Box(low=-1.0, high=1.0, shape=(1,), dtype=np.float32), 'lifecycle_progress': spaces.Box(low=0.0, high=1.0, shape=(1,), dtype=np.float32), 'in_transit': spaces.Box(low=0.0, high=1.0, shape=(1,), dtype=np.float32), 'order_history': spaces.Box(low=0.0, high=1.0, shape=(self.order_history_length,), dtype=np.float32), 'shipment_features': spaces.Box(low=0.0, high=1.0, shape=(self.max_visible_shipments, 2), dtype=np.float32), 'demand_forecast': spaces.Box(low=0.0, high=1.0, shape=(len(self.demand_forecast_horizons),), dtype=np.float32)})
+        self.inventory = 0
+        self.demand = 0
+        self.step_count = 0
+        self._shipments: list[dict[str, int]] = []
+        self._in_transit_total = 0
+        self.order_history = np.zeros(self.order_history_length, dtype=np.float32)
+        self._capacity_scale = max(float(self.capacity), 1.0)
+        self._order_scale = max(float(self.max_order), 1.0)
+        self._quantity_scale = max(float(self.max_order), 1.0)
+        self._age_scale = max(float(self.max_lead_time), 1.0)
+        self._max_lead_time_float = float(self.max_lead_time)
+        self._demand_forecast_scale = max(self.demand_lambda, 1e-08)
+        self._build_lookup_tables()
+
+    def _build_lookup_tables(self) -> None:
+        horizons = [int(h) for h in self.demand_forecast_horizons]
+        self._forecast_horizons_int = tuple(horizons)
+        n_steps = self.episode_length + 1
+        n_lambda = n_steps + max(horizons)
+        self._lambda_table = [self._compute_demand_lambda_at_step(s) for s in range(n_lambda)]
+        self._progress_table = [self._get_lifecycle_progress_at_step(s) for s in range(n_steps)]
+        self._phase_table = [self._compute_lifecycle_phase_at_step(s) for s in range(n_steps)]
+        lam = np.asarray(self._lambda_table, dtype=np.float64)
+        index = np.arange(n_steps, dtype=np.int64)[:, None] + np.asarray(horizons, dtype=np.int64)[None, :]
+        forecast = (lam[index] / self._demand_forecast_scale).astype(np.float32)
+        np.clip(forecast, 0.0, 1.0, out=forecast)
+        self._forecast_table = forecast
+
+    def _lambda_at_step(self, step: int) -> float:
+        table = self._lambda_table
+        if 0 <= step < len(table):
+            return table[step]
+        return self._compute_demand_lambda_at_step(step)
+
+    def _get_in_transit(self) -> int:
+        return int(self._in_transit_total)
+
+    def _get_open_shipment_features(self) -> np.ndarray:
+        max_visible = self.max_visible_shipments
+        features = np.zeros((max_visible, 2), dtype=np.float32)
+        shipments = self._shipments
+        if not shipments:
+            return features
+        visible = shipments[::-1][:max_visible]
+        count = len(visible)
+        data = np.array([(shipment['qty'], shipment['placed_step']) for shipment in visible], dtype=np.float64)
+        age = self.step_count - data[:, 1]
+        np.clip(age, 0.0, self._max_lead_time_float, out=age)
+        features[:count, 0] = data[:, 0] / self._quantity_scale
+        features[:count, 1] = age / self._age_scale
+        np.clip(features, 0.0, 1.0, out=features)
+        return features
+
+    def _get_demand_forecast_features(self) -> np.ndarray:
+        step = self.step_count
+        table = self._forecast_table
+        if 0 <= step < table.shape[0]:
+            return table[step].copy()
+        demand_scale = self._demand_forecast_scale
+        forecast = [self._lambda_at_step(step + horizon) / demand_scale for horizon in self._forecast_horizons_int]
+        return np.clip(np.asarray(forecast, dtype=np.float32), 0.0, 1.0)
+
+    def _get_obs(self) -> dict[str, np.ndarray]:
+        inventory_normalized = self.inventory / self._capacity_scale
+        demand_normalized = self.demand / self.demand_obs_cap
+        if demand_normalized < 0.0:
+            demand_normalized = 0.0
+        elif demand_normalized > 1.0:
+            demand_normalized = 1.0
+        days_from_release_normalized = (self.step_count - self.demand_warmup_periods) / self.days_from_release_scale
+        if days_from_release_normalized < -1.0:
+            days_from_release_normalized = -1.0
+        elif days_from_release_normalized > 1.0:
+            days_from_release_normalized = 1.0
+        if self.max_in_transit > 0.0:
+            in_transit_normalized = self._in_transit_total / self.max_in_transit
+        else:
+            in_transit_normalized = 0.0
+        order_history_normalized = self.order_history / self._order_scale
+        np.clip(order_history_normalized, 0.0, 1.0, out=order_history_normalized)
+        return {'inventory': np.array([inventory_normalized], dtype=np.float32), 'demand': np.array([demand_normalized], dtype=np.float32), 'days_from_release': np.array([days_from_release_normalized], dtype=np.float32), 'lifecycle_progress': np.array([self._get_lifecycle_progress()], dtype=np.float32), 'in_transit': np.array([in_transit_normalized], dtype=np.float32), 'order_history': order_history_normalized, 'shipment_features': self._get_open_shipment_features(), 'demand_forecast': self._get_demand_forecast_features()}
+
+    @staticmethod
+    def _smoothstep(value: float) -> float:
+        x = float(np.clip(value, 0.0, 1.0))
+        return x * x * (3.0 - 2.0 * x)
+
+    def _get_days_from_release(self) -> int:
+        return int(self.step_count) - self.demand_warmup_periods
+
+    def _get_product_age(self) -> int:
+        return max(0, self._get_days_from_release())
+
+    def _get_product_age_at_step(self, step: int) -> int:
+        return max(0, self._get_days_from_release_at_step(step))
+
+    def _get_days_from_release_at_step(self, step: int) -> int:
+        return step - self.demand_warmup_periods
+
+    def _get_lifecycle_progress(self) -> float:
+        step = self.step_count
+        table = self._progress_table
+        if 0 <= step < len(table):
+            return table[step]
+        return self._get_lifecycle_progress_at_step(step)
+
+    def _get_lifecycle_progress_at_step(self, step: int) -> float:
+        if step < self.demand_warmup_periods:
+            return 0.0
+        age = self._get_product_age_at_step(step)
+        length = self.demand_lifecycle_length
+        if self.repeat_product_lifecycle:
+            cycle_age = age % length
+            return float(cycle_age / max(1, length - 1))
+        return float(np.clip(age / max(1, length - 1), 0.0, 1.0))
+
+    def _get_lifecycle_phase(self) -> str:
+        step = self.step_count
+        table = self._phase_table
+        if 0 <= step < len(table):
+            return table[step]
+        return self._compute_lifecycle_phase_at_step(step)
+
+    def _compute_lifecycle_phase_at_step(self, step: int) -> str:
+        if step < self.demand_warmup_periods:
+            return 'warmup'
+        age = self._get_product_age_at_step(step)
+        progress = self._get_lifecycle_progress_at_step(step)
+        intro_end = self.demand_intro_fraction
+        growth_end = intro_end + self.demand_growth_fraction
+        maturity_end = growth_end + self.demand_maturity_fraction
+        if progress < intro_end:
+            return 'introduction'
+        if progress < growth_end:
+            return 'growth'
+        if progress < maturity_end:
+            return 'maturity'
+        if age >= self.demand_lifecycle_length:
+            return 'saturation'
+        return 'decline'
+
+    def _get_current_demand_lambda(self) -> float:
+        return self._lambda_at_step(self.step_count)
+
+    def _compute_demand_lambda_at_step(self, step: int) -> float:
+        if step < self.demand_warmup_periods:
+            return 0.0
+        peak = self.demand_lambda
+        start = peak * self.demand_start_ratio
+        intro_target = peak * self.demand_intro_end_ratio
+        end = peak * self.demand_end_ratio
+        progress = self._get_lifecycle_progress_at_step(step)
+        intro_end = self.demand_intro_fraction
+        growth_end = intro_end + self.demand_growth_fraction
+        maturity_end = growth_end + self.demand_maturity_fraction
+        if progress < intro_end:
+            local = progress / intro_end if intro_end > 0.0 else 1.0
+            weight = self._smoothstep(local)
+            return float(start + weight * (intro_target - start))
+        if progress < growth_end:
+            width = self.demand_growth_fraction
+            local = (progress - intro_end) / width if width > 0.0 else 1.0
+            weight = self._smoothstep(local)
+            return float(intro_target + weight * (peak - intro_target))
+        if progress < maturity_end:
+            return float(peak)
+        width = self.demand_decline_fraction
+        local = (progress - maturity_end) / width if width > 0.0 else 1.0
+        local = np.clip(local, 0.0, 1.0)
+        weight = self._smoothstep(local)
+        return float(peak + weight * (end - peak))
+
+    def _sample_demand(self) -> int:
+        demand_mean = self._lambda_at_step(self.step_count)
+        if demand_mean <= 0.0:
+            return 0
+        return int(self.np_random.poisson(demand_mean))
+
+    def _get_future_demand_lambda(self, days_ahead: int) -> float:
+        if days_ahead < 0:
+            raise ValueError('days_ahead must be >= 0')
+        return self._lambda_at_step(self.step_count + days_ahead)
+
+    def _sample_lead_time(self) -> int:
+        if self.lead_time_std == 0:
+            lead_time = int(round(self.lead_time_mean))
+        else:
+            lead_time = int(round(self.np_random.normal(loc=self.lead_time_mean, scale=self.lead_time_std)))
+        if lead_time < 1:
+            return 1
+        if lead_time > self.max_lead_time:
+            return self.max_lead_time
+        return lead_time
+
+    def _advance_existing_shipments(self) -> int:
+        arriving = 0
+        still_in_transit: list[dict[str, int]] = []
+        keep = still_in_transit.append
+        for shipment in self._shipments:
+            remaining = shipment['remaining'] - 1
+            shipment['remaining'] = remaining
+            if remaining <= 0:
+                arriving += shipment['qty']
+            else:
+                keep(shipment)
+        self._shipments = still_in_transit
+        self._in_transit_total -= arriving
+        return arriving
+
+    def _place_end_of_period_order(self, order_qty: int) -> Optional[int]:
+        if order_qty <= 0:
+            return None
+        sampled_lead_time = self._sample_lead_time()
+        qty = int(order_qty)
+        self._shipments.append({'id': self._next_shipment_id, 'qty': qty, 'remaining': sampled_lead_time, 'initial_lead_time': sampled_lead_time, 'placed_step': int(self.step_count)})
+        self._in_transit_total += qty
+        self._next_shipment_id += 1
+        return sampled_lead_time
+
+    def _update_order_history(self, order_qty: int) -> None:
+        history = self.order_history
+        if self.order_history_length > 1:
+            history[1:] = history[:-1]
+        history[0] = float(order_qty)
+
+    def _is_valid_action(self, action) -> bool:
+        if type(action) is np.ndarray and action.dtype is _FLOAT32 and (action.shape == (1,)):
+            value = float(action[0])
+            return 0.0 <= value <= 1.0
+        return self.action_space.contains(action)
+
+    def reset(self, *, seed: Optional[int]=None, options: Optional[dict[str, Any]]=None):
+        super().reset(seed=seed)
+        options = options or {}
+        inventory = int(options.get('initial_inventory', self.initial_inventory))
+        if not 0 <= inventory <= self.capacity:
+            raise ValueError('initial_inventory must be between 0 and capacity')
+        self.inventory = inventory
+        self.step_count = 0
+        self._shipments = []
+        self._in_transit_total = 0
+        self._next_shipment_id = 0
+        self.last_info = {}
+        self.demand = int(options.get('initial_demand', self._sample_demand()))
+        if self.demand < 0:
+            raise ValueError('initial_demand must be >= 0')
+        self.order_history = np.zeros(self.order_history_length, dtype=np.float32)
+        obs = self._get_obs()
+        info = {'inventory': self.inventory, 'demand': self.demand, 'demand_lambda_current': self._get_current_demand_lambda(), 'lifecycle_progress': self._get_lifecycle_progress(), 'days_from_release': self._get_days_from_release(), 'lifecycle_phase': self._get_lifecycle_phase(), 'in_transit': 0}
+        return (obs, info)
+
+    def step(self, action):
+        if not self._is_valid_action(action):
+            raise ValueError(f'Invalid action {action!r}')
+        order_qty = int(np.clip(action[0], 0.0, 1.0) * self.max_order)
+        current_demand = int(self.demand)
+        inventory = self.inventory
+        sold = min(inventory, current_demand)
+        lost_sales = current_demand - sold
+        inventory -= sold
+        arriving = self._advance_existing_shipments()
+        free_capacity = self.capacity - inventory
+        accepted = min(arriving, free_capacity)
+        overflow = max(arriving - free_capacity, 0)
+        inventory += accepted
+        self.inventory = inventory
+        revenue = sold * self.selling_price
+        inventory_holding_cost = inventory * self.holding_cost
+        excess_order_cost = overflow * self.overflow_cost
+        lost_sales_penalty = lost_sales * self.lost_sales_cost
+        sampled_lead_time = self._place_end_of_period_order(order_qty)
+        ordering_cost = order_qty * self.purchase_cost
+        reward = revenue - ordering_cost - inventory_holding_cost - excess_order_cost - lost_sales_penalty
+        reward = reward / 2000
+        self.last_reward = float(reward)
+        self._update_order_history(order_qty)
+        self.step_count += 1
+        step = self.step_count
+        self.demand = self._sample_demand()
+        terminated = False
+        truncated = step >= self.episode_length
+        info = {'ordered_at_period_end': order_qty, 'sampled_lead_time': sampled_lead_time, 'reward': float(reward), 'current_demand': current_demand, 'next_demand': self.demand, 'demand_lambda_next': self._lambda_at_step(step), 'lifecycle_progress': self._get_lifecycle_progress(), 'days_from_release': step - self.demand_warmup_periods, 'lifecycle_phase': self._get_lifecycle_phase(), 'sold': sold, 'lost_sales': lost_sales, 'arriving_before_order': arriving, 'accepted': accepted, 'overflow': overflow, 'inventory_end': inventory, 'in_transit_after_order': self._in_transit_total, 'revenue': float(revenue), 'ordering_cost': float(ordering_cost), 'holding_cost': float(inventory_holding_cost), 'overflow_cost': float(excess_order_cost), 'lost_sales_cost': float(lost_sales_penalty)}
+        self.last_info = info
+        if self.render_mode == 'human':
+            self.render()
+        return (self._get_obs(), float(reward), terminated, truncated, info)
