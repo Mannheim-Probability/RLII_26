@@ -485,6 +485,9 @@ class ExperimentManager:
             if kwargs_key in hyperparams.keys() and isinstance(hyperparams[kwargs_key], str):
                 hyperparams[kwargs_key] = eval(hyperparams[kwargs_key])
 
+        if isinstance(hyperparams.get("rollout_buffer_class"), str):
+            hyperparams["rollout_buffer_class"] = get_class_by_name(hyperparams["rollout_buffer_class"])
+
         # Preprocess monitor kwargs
         if "monitor_kwargs" in hyperparams.keys():
             self.monitor_kwargs = hyperparams["monitor_kwargs"]

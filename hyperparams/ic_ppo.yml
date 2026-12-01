@@ -1,0 +1,23 @@
+CartPole-v1: &ic_ppo_defaults
+  policy: MlpPolicy
+  n_envs: 8
+  n_timesteps: 100000
+  n_steps_start: 4
+  n_steps_max: 1024
+  batch_size: 8
+  gamma: 0.99
+  minibatch_mode: fixed_size
+
+MountainCar-v0:
+  <<: *ic_ppo_defaults
+  n_timesteps: 1000000
+  n_epochs: 4
+  gae_lambda: 0.98
+  normalize: true
+
+LunarLander-v3:
+  <<: *ic_ppo_defaults
+  n_timesteps: 1000000
+  n_epochs: 4
+  gae_lambda: 0.98
+  ent_coef: 0.01
